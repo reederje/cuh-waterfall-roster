@@ -738,13 +738,24 @@ def test_weighted_blocked_key_ignored_for_sole_candidate():
 
 
 def test_assignment_streak_increments_and_resets():
-    date_key = "2026-08-28"
     for _ in range(3):
-        flask_app._record_streak_assignment(date_key, "A")
-    assert flask_app._get_assignment_streak(date_key) == ("A", 3)
-    flask_app._record_streak_assignment(date_key, "B")
-    assert flask_app._get_assignment_streak(date_key) == ("B", 1)
-    assert flask_app._get_assignment_streak("2026-08-29") == (None, 0)
+        flask_app._record_streak_assignment("A")
+    assert flask_app._get_assignment_streak() == ("A", 3)
+    flask_app._record_streak_assignment("B")
+    assert flask_app._get_assignment_streak() == ("B", 1)
+
+
+def test_assignment_streak_clears_when_physician_leaves_roster():
+    shifts = _two_physician_shifts()
+    first_key, _ = _supertrack_next(shifts)
+    _force_streak(first_key, 4)
+    assert _supertrack_next(shifts)[0] != first_key
+    assert flask_app._get_assignment_streak() == (first_key, 4)
+
+    with patch.object(flask_app, "_post", side_effect=_mock_post_factory(None, {"scheduled_shifts": []})):
+        flask_app._SHIFTS_CACHE.clear()
+        flask_app.build_roster()
+    assert flask_app._get_assignment_streak() == (None, 0)
 
 
 def _two_physician_shifts():
@@ -764,9 +775,8 @@ def _supertrack_next(shifts):
 
 
 def _force_streak(phys_key, count):
-    date_key = datetime.now().date().isoformat()
     for _ in range(count):
-        flask_app._record_streak_assignment(date_key, phys_key)
+        flask_app._record_streak_assignment(phys_key)
 
 
 def test_four_consecutive_assignments_move_next_up_to_second_lowest():
@@ -790,10 +800,8 @@ def test_other_assignment_or_pod_assignment_resets_streak_block():
         flask_app._physician_key(p) for p in physicians
         if flask_app._physician_key(p) != first_key
     )
-    date_key = datetime.now().date().isoformat()
-
     _force_streak(first_key, 4)
-    flask_app._record_streak_assignment(date_key, other_key)
+    flask_app._record_streak_assignment(other_key)
     assert _supertrack_next(shifts)[0] == first_key
 
 
@@ -806,7 +814,7 @@ def test_skip_does_not_count_toward_streak():
     with patch.object(flask_app, "_post", side_effect=_mock_post_factory(None, shifts)):
         socket_client.emit("skip_next_up")
 
-    assert flask_app._get_assignment_streak(datetime.now().date().isoformat()) == (first_key, 3)
+    assert flask_app._get_assignment_streak() == (first_key, 3)
 
 
 def test_supertrack_day_simulation():

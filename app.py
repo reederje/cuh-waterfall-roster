@@ -675,12 +675,16 @@ def _advance_rotation_counter(date_key, steps=1):
             conn.commit()
 
 
-def _get_assignment_streak(date_key):
+# The streak is one global row (not per day) so it survives midnight.
+STREAK_STATE_KEY = "global"
+
+
+def _get_assignment_streak():
     try:
         with _state_db_conn() as conn:
             row = conn.execute(
                 "SELECT last_phys_key, streak_count FROM assignment_streak_state WHERE date_key = ?",
-                (date_key,),
+                (STREAK_STATE_KEY,),
             ).fetchone()
         if row:
             return row[0], row[1]
@@ -689,9 +693,19 @@ def _get_assignment_streak(date_key):
     return None, 0
 
 
-def _record_streak_assignment(date_key, phys_key):
+def _clear_assignment_streak():
     with _STATE_DB_LOCK:
-        last_key, count = _get_assignment_streak(date_key)
+        with _state_db_conn() as conn:
+            conn.execute(
+                "DELETE FROM assignment_streak_state WHERE date_key = ?",
+                (STREAK_STATE_KEY,),
+            )
+            conn.commit()
+
+
+def _record_streak_assignment(phys_key):
+    with _STATE_DB_LOCK:
+        last_key, count = _get_assignment_streak()
         count = count + 1 if last_key == phys_key else 1
         with _state_db_conn() as conn:
             conn.execute(
@@ -704,7 +718,7 @@ def _record_streak_assignment(date_key, phys_key):
                     streak_count = excluded.streak_count,
                     updated_at = excluded.updated_at
                 """,
-                (date_key, phys_key, count, datetime.now().isoformat()),
+                (STREAK_STATE_KEY, phys_key, count, datetime.now().isoformat()),
             )
             conn.commit()
 
@@ -786,7 +800,14 @@ def _hydrate_supertrack_state(areas, date_key, now, selection_mode):
     Entries recorded in skip_state are excluded from being chosen."""
     supertrack_state = {}
     skipped_keys = _get_skipped_keys(date_key)
-    streak_key, streak_count = _get_assignment_streak(date_key)
+    streak_key, streak_count = _get_assignment_streak()
+    on_roster_keys = {
+        _physician_key(p) for area in areas for p in area.get("current_physicians", [])
+    }
+    # Shift keys repeat daily, so drop a streak once its physician is off the roster.
+    if streak_key and streak_key not in on_roster_keys:
+        _clear_assignment_streak()
+        streak_key, streak_count = None, 0
     blocked_key = streak_key if streak_count >= MAX_CONSECUTIVE_ASSIGNMENTS else None
 
     for area in areas:
@@ -1071,7 +1092,7 @@ def handle_record_assignment(payload):
 
     _increment_assignment_count(shift_key)
     _record_assignment_history(physician.get("name", "Unknown"), (area or {}).get("name", ""))
-    _record_streak_assignment(datetime.now().date().isoformat(), _physician_key(physician))
+    _record_streak_assignment(_physician_key(physician))
     if area and (area.get("is_supertrack") or area.get("name") in ROTATION_POD_AREAS):
         date_key = datetime.now().date().isoformat()
         steps = 1
